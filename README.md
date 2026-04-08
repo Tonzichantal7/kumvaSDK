@@ -95,3 +95,23 @@ To learn more about React Native, take a look at the following resources:
 - [Learn the Basics](https://reactnative.dev/docs/getting-started) - a **guided tour** of the React Native **basics**.
 - [Blog](https://reactnative.dev/blog) - read the latest official React Native **Blog** posts.
 - [`@facebook/react-native`](https://github.com/facebook/react-native) - the Open Source; GitHub **repository** for React Native.
+
+## MinewSensorKit flow (temperature + humidity focus)
+
+This project lives on the **MinewSensorKit** SDK described in the documentation you cited. The app integrates the SDK through the Kotlin bridge at `android/app/src/main/java/com/minewsensorapp/MinewBleModule.kt` and uses React Native screens to display temperature/humidity data and trigger history syncs.
+
+### Key pieces
+| Responsibility | Location | Notes |
+|---|---|---|
+| BLE management (scan/connect/password/frames) | `MinewBleModule.kt` | Uses `IndustrySensorBleManager`, listens to `OnScanSensorResultListener`, injects the secret key, handles `readThHistoryData`, and emits events to React Native. |
+| Native event bridge | `src/ble/RealBleService.ts` | Listens for `onDevicesUpdated`, `onConnectionChange`, and `onHistoryDataReceived`; exposes methods for manual sync, configuration, and data persistence. |
+| Dashboard UI + auto/manual sync | `src/screens/DashboardScreen.tsx` | Shows sorted device cards with real-time or cached TH readings, auto-syncs every 10 min, allows manual “Sync Now”, and marks online/offline with colored dots. |
+| Detail + history | `src/screens/DeviceDetailScreen.tsx` | Executes `bleService.readHistoryData`, persists records via `src/database/deviceRepository.ts`, and updates `last_synced_at`. Sync button still uses `minewtech1234567` unless a different secret is saved per device. |
+| Local SQLite store | `src/database/db.ts` + `deviceRepository.ts` | Two tables (`devices`, `readings`). Devices now track `last_synced_at`; readings capture timestamps so everything works offline. |
+
+### Plan for the remaining work
+1. **Landing/error page (if Bluetooth/perms fail)** – Create a simple “Landing” screen that replaces the dashboard when Bluetooth isn’t enabled or no permissions are granted, and route to Dashboard only when the environment is ready (`AppNavigator`, `DashboardScreen`).  
+2. **Crash fix & sync guarantee** – With the crash log from Android (see `adb logcat`), identify the exception thrown when tapping a dashboard widget, fix the null/async issue, and re-run `bleService.connectToDevice` so history sync fires reliably.  
+3. **Historical data visibility/offline resilience** – Ensure the dashboard always shows the latest cached TH reading (`getReadingsForDevice`), even when offline, and improve logging in `MinewBleModule.resolveTemperatureHumidity` so you can confirm frames are being parsed within ~3 seconds.  
+4. **Documentation cleanup** – Keep this README aligned with the Minew guide above, including the mission to focus solely on temperature/humidity sensors, and note that the secret key `minewtech1234567` is used for syncs unless overridden in the device configuration screen.
+5. **Prepare for demo** – Build an APK via `./gradlew assembleRelease`, install it on the emulator/device, and confirm the dashboard stacks start without crashing. Keep adb logcat open to catch any remaining `FATAL EXCEPTION` entries during the presentation.
