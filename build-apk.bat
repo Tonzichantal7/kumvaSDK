@@ -35,6 +35,7 @@ if not exist "android\app\src\main\assets" mkdir "android\app\src\main\assets"
 call node node_modules/react-native/local-cli/cli.js bundle ^
     --platform android ^
     --dev false ^
+    --reset-cache ^
     --entry-file index.js ^
     --bundle-output android/app/src/main/assets/index.android.bundle ^
     --assets-dest android/app/src/main/res 2>nul
@@ -44,6 +45,7 @@ if errorlevel 1 (
     call npx react-native bundle ^
         --platform android ^
         --dev false ^
+        --reset-cache ^
         --entry-file index.js ^
         --bundle-output android/app/src/main/assets/index.android.bundle ^
         --assets-dest android/app/src/main/res

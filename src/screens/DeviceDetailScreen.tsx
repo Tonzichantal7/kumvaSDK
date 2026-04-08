@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import {
   View, Text, ScrollView, TouchableOpacity,
   StyleSheet, ActivityIndicator, Dimensions, Alert,
@@ -21,6 +21,7 @@ type Params = { mac: string };
 type NavProp = NativeStackNavigationProp<RootStackParamList>;
 
 const SCREEN_W = Dimensions.get('window').width;
+const DEFAULT_SECRET_KEY = 'minewtech1234567';
 
 function buildChartData(readings: Reading[], deviceMin = 0, deviceMax = 30) {
   const byDay: Record<string, number[]> = {};
@@ -64,21 +65,26 @@ export default function DeviceDetailScreen() {
 
   const [device,    setDevice]    = useState<Device | null>(null);
   const [incidents, setIncidents] = useState(0);
-  const [latest,    setLatest]    = useState<Reading | null>(null);
-  const [live,      setLive]      = useState<SensorReading | null>(null);
-  const [chartData, setChartData] = useState<{ labels: string[]; data: number[]; yMin: number; yMax: number } | null>(null);
-  const [loading,   setLoading]   = useState(true);
+  const [latest,     setLatest]     = useState<Reading | null>(null);
+  const [live,       setLive]       = useState<SensorReading | null>(null);
+  const [chartData,  setChartData]  = useState<{ labels: string[]; data: number[]; yMin: number; yMax: number } | null>(null);
+  const [loading,    setLoading]    = useState(true);
+  const [historyRows, setHistoryRows] = useState<Reading[]>([]);
+  const [passwordModalVisible, setPasswordModalVisible] = useState(false);
+  const [passwordInput, setPasswordInput] = useState(DEFAULT_SECRET_KEY);
+  const [passwordPromptError, setPasswordPromptError] = useState<string | null>(null);
 
   const [connState, setConnState] = useState<'disconnected' | 'connected' | 'connecting' | 'connected_complete'>('disconnected');
   const [syncing,   setSyncing]   = useState(false);
   const syncingRef = React.useRef(false);
+  const passwordForSync = React.useRef(DEFAULT_SECRET_KEY);
 
   const load = useCallback(async () => {
     const [dev, count, week, recent] = await Promise.all([
       getDeviceByMac(mac),
       getIncidentCount(mac),
       getReadingsLast7Days(mac),
-      getReadingsForDevice(mac, 1),
+      getReadingsForDevice(mac, 50),
     ]);
     setDevice(dev);
     setIncidents(count);
@@ -86,6 +92,10 @@ export default function DeviceDetailScreen() {
     const built = buildChartData(week, dev?.min_temp ?? 0, dev?.max_temp ?? 30);
     setChartData(built);
     setLoading(false);
+    setHistoryRows(recent);
+    if (dev?.secret_key) {
+      setPasswordInput(dev.secret_key);
+    }
   }, [mac]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
@@ -111,6 +121,12 @@ export default function DeviceDetailScreen() {
         if (state === 'connected_complete' && syncingRef.current) {
            bleService.readHistoryData(mac);
            syncingRef.current = false; // Reset to prevent double triggers
+        }
+        if (state === 'password_error') {
+           setSyncing(false);
+           syncingRef.current = false;
+           setPasswordPromptError('Password was rejected, please try again.');
+           setPasswordModalVisible(true);
         }
       }
     });
@@ -166,19 +182,23 @@ export default function DeviceDetailScreen() {
     bleService.disconnectDevice(mac);
   };
 
-  const handleSyncHistory = () => {
+  const startHistorySync = useCallback((password: string) => {
+    const syncKey = password || DEFAULT_SECRET_KEY;
+    passwordForSync.current = syncKey;
+    setPasswordInput(syncKey);
+    setPasswordPromptError(null);
+    setPasswordModalVisible(false);
+    setDevice(prev => prev ? { ...prev, secret_key: syncKey } : prev);
+
     setSyncing(true);
     syncingRef.current = true;
-    
+
     if (connState === 'connected_complete') {
        bleService.readHistoryData(mac);
-       syncingRef.current = false;
     } else {
-       // Autonomously connect using saved secret key
-       bleService.connectToDevice(mac, device?.secret_key ?? 'minewtech1234567');
+       bleService.connectToDevice(mac, syncKey);
     }
-    
-    // Safety timeout
+
     setTimeout(() => {
         if (syncingRef.current) {
           setSyncing(false);
@@ -186,6 +206,20 @@ export default function DeviceDetailScreen() {
           load();
         }
     }, 20000);
+  }, [connState, load, mac]);
+
+  const handleSyncHistory = () => {
+    setPasswordPromptError(null);
+    setPasswordInput(device?.secret_key ?? DEFAULT_SECRET_KEY);
+    setPasswordModalVisible(true);
+  };
+
+  const handlePasswordSubmit = () => {
+    if (!passwordInput.trim()) {
+      setPasswordPromptError('Password is required to sync history.');
+      return;
+    }
+    startHistorySync(passwordInput.trim());
   };
 
   const handleToggleUnit = () => {
@@ -202,6 +236,28 @@ export default function DeviceDetailScreen() {
         { text: 'Cancel', style: 'cancel' }
       ]
     );
+  };
+
+  const historySummary = useMemo(() => {
+    if (historyRows.length === 0) return null;
+    const temps = historyRows.map(r => r.temperature);
+    const hums = historyRows.map(r => r.humidity);
+    const sumTemp = temps.reduce((acc, val) => acc + val, 0);
+    const sumHum = hums.reduce((acc, val) => acc + val, 0);
+    return {
+      avgTemp: sumTemp / temps.length,
+      minTemp: Math.min(...temps),
+      maxTemp: Math.max(...temps),
+      avgHum: sumHum / hums.length,
+      minHum: Math.min(...hums),
+      maxHum: Math.max(...hums),
+    };
+  }, [historyRows]);
+
+  const formatTimestamp = (value?: string) => {
+    if (!value) return '—';
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
   };
 
   if (loading) {
@@ -353,6 +409,44 @@ export default function DeviceDetailScreen() {
         </View>
       )}
 
+      {historySummary && (
+        <View style={s.summaryGrid}>
+          {[
+            { label: 'Avg Temp', value: `${historySummary.avgTemp.toFixed(1)}°C` },
+            { label: 'Min Temp', value: `${historySummary.minTemp.toFixed(1)}°C` },
+            { label: 'Max Temp', value: `${historySummary.maxTemp.toFixed(1)}°C` },
+            { label: 'Avg Hum', value: `${historySummary.avgHum.toFixed(1)}%` },
+            { label: 'Min Hum', value: `${historySummary.minHum.toFixed(1)}%` },
+            { label: 'Max Hum', value: `${historySummary.maxHum.toFixed(1)}%` },
+          ].map(card => (
+            <View key={card.label} style={s.summaryCard}>
+              <Text style={s.summaryLabel}>{card.label}</Text>
+              <Text style={s.summaryValue}>{card.value}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+
+      <Text style={s.sectionTitle}>Historical readings</Text>
+      <View style={s.tableHeader}>
+        <Text style={[s.tableCell, s.tableHeaderText]}>Timestamp</Text>
+        <Text style={[s.tableCell, s.tableHeaderText]}>Temp (°C)</Text>
+        <Text style={[s.tableCell, s.tableHeaderText]}>Humidity (%)</Text>
+      </View>
+      {historyRows.length === 0 ? (
+        <View style={[s.noChart, { height: 80 }]}>
+          <Text style={s.noChartText}>No historical records available.</Text>
+        </View>
+      ) : (
+        historyRows.map((row, idx) => (
+          <View key={`${row.recorded_at ?? row.id ?? idx}`} style={[s.tableRow, idx % 2 === 0 && s.tableRowAlt]}>
+            <Text style={s.tableCell}>{formatTimestamp(row.recorded_at)}</Text>
+            <Text style={s.tableCell}>{row.temperature.toFixed(1)}</Text>
+            <Text style={s.tableCell}>{row.humidity.toFixed(1)}</Text>
+          </View>
+        ))
+      )}
+
       {/* Connection and Sync Actions */}
       <View style={s.actionRow}>
         {connState !== 'disconnected' && (
@@ -382,6 +476,28 @@ export default function DeviceDetailScreen() {
           <MaterialDesignIcons name="cog-refresh-outline" size={18} color="#FFFFFF" style={{ marginRight: 6 }} />
           <Text style={s.actionBtnText}>Set Unit</Text>
         </TouchableOpacity>
+
+        <TouchableOpacity 
+          style={[s.actionBtn, { backgroundColor: '#10B981' }]} 
+          onPress={() => {
+            if (connState !== 'connected_complete') {
+                Alert.alert('Not Ready', 'Please wait for full connection.');
+                return;
+            }
+            Alert.alert(
+              'Sensor Storage',
+              'Enable historical data collection on this sensor?',
+              [
+                { text: 'Enable', onPress: () => bleService.setOpenHistoryDataStore(mac, true).then(s => Alert.alert(s ? 'Success' : 'Failed', 'Storage enabled.')) },
+                { text: 'Disable', onPress: () => bleService.setOpenHistoryDataStore(mac, false).then(s => Alert.alert(s ? 'Success' : 'Disabled', 'Storage disabled.')) },
+                { text: 'Cancel', style: 'cancel' }
+              ]
+            );
+          }}
+        >
+          <MaterialDesignIcons name="database-outline" size={18} color="#FFFFFF" style={{ marginRight: 6 }} />
+          <Text style={s.actionBtnText}>Storage</Text>
+        </TouchableOpacity>
       </View>
 
       {/* Reconfigure */}
@@ -397,6 +513,48 @@ export default function DeviceDetailScreen() {
         <MaterialDesignIcons name="cog-outline" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
         <Text style={s.reconfigBtnText}>Reconfigure Device</Text>
       </TouchableOpacity>
+
+      <Modal
+        visible={passwordModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPasswordModalVisible(false)}
+      >
+        <View style={s.modalOverlay}>
+          <View style={s.passwordModal}>
+            <Text style={s.passwordModalTitle}>Enter device password</Text>
+            <Text style={s.passwordModalSub}>Type the Minew secret key before syncing historical data.</Text>
+            <TextInput
+              style={s.input}
+              placeholder="minewtech1234567"
+              value={passwordInput}
+              onChangeText={text => setPasswordInput(text)}
+              secureTextEntry
+              autoCapitalize="none"
+            />
+            {passwordPromptError && (
+              <Text style={s.passwordErrorText}>{passwordPromptError}</Text>
+            )}
+            <View style={s.passwordActions}>
+              <TouchableOpacity
+                style={[s.mBtn, s.mBtnSec, { flex: 1 }]}
+                onPress={() => {
+                  setPasswordModalVisible(false);
+                  setPasswordPromptError(null);
+                }}
+              >
+                <Text style={s.mBtnTextSec}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[s.mBtn, s.mBtnPri, { flex: 1 }]}
+                onPress={handlePasswordSubmit}
+              >
+                <Text style={s.mBtnTextPri}>Sync</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
     </ScrollView>
   );
@@ -429,6 +587,38 @@ const s = StyleSheet.create({
   legendItem:     { flexDirection: 'row', alignItems: 'center', gap: 4 },
   legendDot:      { width: 10, height: 10, borderRadius: 5 },
   legendText:     { fontSize: 11, color: '#64748B' },
+  summaryGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
+  summaryCard: {
+    width: '48%',
+    backgroundColor: '#F1F5F9',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 8,
+  },
+  summaryLabel: { fontSize: 11, color: '#475569' },
+  summaryValue: { fontSize: 16, fontWeight: 'bold', color: '#0F172A' },
+  tableHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    backgroundColor: '#E5E7EB',
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderRadius: 10,
+  },
+  tableHeaderText: { fontWeight: 'bold', color: '#1F2937', fontSize: 12 },
+  tableRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+  },
+  tableRowAlt: { backgroundColor: '#F8FAFC', borderRadius: 6 },
+  tableCell: { flex: 1, fontSize: 12, color: '#1F2937' },
   noChart:        {
     height: 120, backgroundColor: '#F8FAFC', borderRadius: 12,
     justifyContent: 'center', alignItems: 'center', marginBottom: 20, gap: 8,
@@ -447,20 +637,24 @@ const s = StyleSheet.create({
   },
   actionBtnText:  { color: '#FFFFFF', fontWeight: 'bold', fontSize: 14 },
   modalOverlay: {
-    flex: 1, backgroundColor: 'rgba(0,0,0,0.5)',
+    flex: 1, backgroundColor: 'rgba(0,0,0,0.6)',
     justifyContent: 'center', alignItems: 'center', padding: 24,
   },
-  modalContent: {
-    backgroundColor: '#FFFFFF', borderRadius: 16,
-    padding: 24, width: '100%', maxWidth: 400,
+  passwordModal: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 20,
+    width: '100%',
+    maxWidth: 380,
   },
-  modalTitle: { fontSize: 18, fontWeight: 'bold', color: '#1A1A2E', marginBottom: 8 },
-  modalSub: { fontSize: 14, color: '#64748B', marginBottom: 20 },
+  passwordModalTitle: { fontSize: 18, fontWeight: 'bold', color: '#1A1A2E', marginBottom: 8 },
+  passwordModalSub: { fontSize: 14, color: '#64748B', marginBottom: 16 },
+  passwordActions: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  passwordErrorText: { color: '#DC2626', fontSize: 13, marginBottom: 8 },
   input: {
     borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 10,
     padding: 12, color: '#1A1A2E', fontSize: 16, marginBottom: 24,
   },
-  modalActions: { flexDirection: 'row', gap: 12 },
   mBtn: { flex: 1, padding: 14, borderRadius: 10, alignItems: 'center' },
   mBtnSec: { backgroundColor: '#F1F5F9' },
   mBtnPri: { backgroundColor: '#4C72E6' },

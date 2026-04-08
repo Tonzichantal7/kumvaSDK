@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Build
 import android.util.Log
 import com.facebook.react.bridge.*
+import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.ylwl.industry.bean.IndustrialHtSensor
 import com.ylwl.industry.enums.HtFrameType
@@ -53,8 +54,28 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
     private var pendingSecretKey: String = DEFAULT_SECRET_KEY
     private var pendingMac: String = ""
 
+    private val sendPasswordMethod by lazy {
+        try {
+            mBleManager.javaClass.getMethod("sendPassword", String::class.java, String::class.java)
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
     private val mConnStateListener = OnConnStateListener { mac, state ->
-        Log.d(TAG, "Connection state change for $mac: $state")
+        Log.d(TAG, "Connection state change for $mac: ${state.name}")
+        
+        // Handle password verification automatically
+        if (state.name == "VerifyPassword") {
+            sendPasswordMethod?.let { method ->
+                try {
+                    method.invoke(mBleManager, mac, pendingSecretKey)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error invoking sendPassword", e)
+                }
+            } ?: Log.w(TAG, "sendPassword method unavailable; ensure SDK version supports it")
+        }
+
         val stateStr = mapConnectionState(state)
         Log.d(TAG, "Mapped state: $stateStr")
         val map = Arguments.createMap().apply {
@@ -71,11 +92,14 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
     }
 
     private fun mapConnectionState(state: MSensorConnectionState): String {
-        return when (state) {
-            MSensorConnectionState.Connecting -> "connecting"
-            MSensorConnectionState.Connected -> "connected"
-            MSensorConnectionState.ConnectComplete -> "connected_complete"
-            MSensorConnectionState.Disconnect -> "disconnected"
+        return when (state.name) {
+            "Connecting" -> "connecting"
+            "Connected" -> "connected"
+            "VerifyPassword" -> "verify_password"
+            "PasswordError" -> "password_error"
+            "ConnectComplete" -> "connected_complete"
+            "FirmwareUpgradeSuccessfully" -> "firmware_upgrade_successfully"
+            "Disconnect" -> "disconnected"
             else -> "unknown"
         }
     }
@@ -161,24 +185,26 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun connectToDevice(mac: String, key: String?) {
-        val sensor = synchronized(discoveredDevices) {
-            discoveredDevices[mac]?.sensorInstance
-        }
-        
-        pendingMac = mac
-        pendingSecretKey = key ?: DEFAULT_SECRET_KEY
-
-        if (sensor != null) {
-            Log.d(TAG, "Connecting to $mac with key=${pendingSecretKey.take(4)}...")
-            mBleManager.setSecretKey(pendingSecretKey)
-            mBleManager.connect(reactContext, sensor)
-        } else {
-            Log.w(TAG, "No sensor instance for $mac, trying direct MAC connect")
-            mBleManager.setSecretKey(pendingSecretKey)
+        UiThreadUtil.runOnUiThread {
             try {
-                mBleManager.connect(reactContext, mac)
+                val sensor = synchronized(discoveredDevices) {
+                    discoveredDevices[mac]?.sensorInstance
+                }
+                
+                pendingMac = mac
+                pendingSecretKey = key ?: DEFAULT_SECRET_KEY
+
+                Log.d(TAG, "Connecting to $mac (on UI thread) with key=${pendingSecretKey.take(4)}...")
+                mBleManager.setSecretKey(pendingSecretKey)
+                
+                if (sensor != null) {
+                    mBleManager.connect(reactContext, sensor)
+                } else {
+                    Log.w(TAG, "No sensor instance for $mac, trying direct MAC connect")
+                    mBleManager.connect(reactContext, mac)
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "Direct MAC connect failed", e)
+                Log.e(TAG, "Failed to initiate connection for $mac", e)
                 val map = Arguments.createMap().apply {
                     putString("mac", mac)
                     putString("state", "disconnected")
@@ -195,39 +221,91 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun readHistoryData(mac: String) {
-        Log.d(TAG, "readHistoryData called for $mac")
-        val systemTime = System.currentTimeMillis() / 1000
-        val startTime = systemTime - 60 * 60 * 24 * 7 // 7 days ago
-        val endTime = systemTime
-        Log.d(TAG, "History range: startTime=$startTime endTime=$endTime systemTime=$systemTime")
+        UiThreadUtil.runOnUiThread {
+            Log.d(TAG, "readHistoryData called for $mac (on UI thread)")
+            val systemTime = System.currentTimeMillis() / 1000
+            val startTime = systemTime - 60 * 60 * 24 * 7
+            val endTime = systemTime
 
-        mBleManager.readHtHistoryData(mac, startTime, endTime, systemTime, object : OnReceiveDataListener<HtHistoryData> {
-            override fun receiverData(macAddress: String?, list: List<HtHistoryData>?) {
-                try {
-                    val array = Arguments.createArray()
-                    if (list != null) {
-                        for (data in list) {
-                            try {
-                                array.pushMap(Arguments.createMap().apply {
-                                    putDouble("temperature", data.temperature.toDouble())
-                                    putDouble("humidity", data.humidity.toDouble())
-                                    putString("timestamp", data.time.toString())
-                                })
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Error parsing history record", e)
+            // We create a proxy listener that can handle whichever callback is triggered
+            val invocationHandler = java.lang.reflect.InvocationHandler { _, method, args ->
+                if (method.name == "receiverData" && args != null && args.size >= 2) {
+                    val macAddress = args[0] as? String
+                    val list = args[1] as? List<*>
+                    try {
+                        val array = Arguments.createArray()
+                        if (list != null) {
+                            for (data in list) {
+                                if (data == null) continue
+                                try {
+                                    // Extract temperature, humidity, time via reflection
+                                    val tMethod = data.javaClass.getMethod("getTemperature")
+                                    val hMethod = data.javaClass.getMethod("getHumidity")
+                                    val timeMethod = data.javaClass.getMethod("getTime")
+                                    
+                                    val tempObj = tMethod.invoke(data)
+                                    val humObj = hMethod.invoke(data)
+                                    val timeObj = timeMethod.invoke(data)
+                                    
+                                    val tVal = (tempObj as? Number)?.toDouble() ?: tempObj.toString().toDoubleOrNull() ?: 0.0
+                                    val hVal = (humObj as? Number)?.toDouble() ?: humObj.toString().toDoubleOrNull() ?: 0.0
+                                    val timeStr = timeObj?.toString() ?: ""
+
+                                    array.pushMap(Arguments.createMap().apply {
+                                        putDouble("temperature", tVal)
+                                        putDouble("humidity", hVal)
+                                        putString("timestamp", timeStr)
+                                    })
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "Error parsing history record via reflection", e)
+                                }
                             }
                         }
+                        val result = Arguments.createMap().apply {
+                            putString("mac", macAddress ?: mac)
+                            putArray("history", array)
+                        }
+                        emit("onHistoryDataReceived", result)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Fatal error in history receiver", e)
                     }
-                    val result = Arguments.createMap().apply {
-                        putString("mac", macAddress ?: mac)
-                        putArray("history", array)
-                    }
-                    emit("onHistoryDataReceived", result)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Fatal error in history receiver", e)
                 }
+                null
             }
-        })
+
+            try {
+                val listenerClass = Class.forName("com.minewtech.sensor.ble.interfaces.outside.OnReceiveDataListener")
+                val listenerProxy = java.lang.reflect.Proxy.newProxyInstance(
+                    listenerClass.classLoader,
+                    arrayOf(listenerClass),
+                    invocationHandler
+                )
+
+                // Try the user-specified user API first: void readThHistoryData(String macAddress, OnReceiveDataListener listener)
+                try {
+                    val method = mBleManager.javaClass.getMethod("readThHistoryData", String::class.java, listenerClass)
+                    method.invoke(mBleManager, mac, listenerProxy)
+                    Log.d(TAG, "Successfully invoked readThHistoryData")
+                    return@runOnUiThread
+                } catch (e: NoSuchMethodException) {
+                    Log.d(TAG, "readThHistoryData not found, trying readHtHistoryData")
+                }
+
+                // Fallback to the old method if available
+                try {
+                    val method = mBleManager.javaClass.getMethod("readHtHistoryData", String::class.java, Long::class.java, Long::class.java, Long::class.java, listenerClass)
+                    method.invoke(mBleManager, mac, startTime, endTime, systemTime, listenerProxy)
+                    Log.d(TAG, "Successfully invoked readHtHistoryData")
+                    return@runOnUiThread
+                } catch (e: NoSuchMethodException) {
+                    Log.d(TAG, "readHtHistoryData not found")
+                }
+                
+                Log.e(TAG, "No valid history reading method found in SDK manager")
+            } catch (e: Exception) {
+                Log.e(TAG, "Reflection failed to invoke history reading method", e)
+            }
+        }
     }
 
     @ReactMethod
@@ -242,6 +320,59 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
                 emit("onConfigResult", map)
             }
         })
+    }
+
+    /**
+     * setOpenHistoryDataStore
+     *
+     * Enables/disables historical data storage on the sensor.
+     * Uses reflection to handle SDK variation (setOpenHistoryDataStore or setDataStoreOptionSwitch).
+     */
+    @ReactMethod
+    fun setOpenHistoryDataStore(mac: String, isOpen: Boolean, promise: Promise) {
+        Log.d(TAG, "setOpenHistoryDataStore called for $mac, isOpen=$isOpen")
+        
+        val listener = object : OnModifyConfigurationListener {
+            override fun onModifyResult(success: Boolean) {
+                Log.d(TAG, "Storage config result for $mac: $success")
+                val map = Arguments.createMap().apply {
+                    putString("mac", mac)
+                    putBoolean("success", success)
+                    putString("type", "storage")
+                }
+                emit("onConfigResult", map)
+                promise.resolve(success)
+            }
+        }
+
+        try {
+            // 1. Try setOpenHistoryDataStore (User's suggested name)
+            try {
+                val method = mBleManager.javaClass.getMethod("setOpenHistoryDataStore", String::class.java, Boolean::class.java, OnModifyConfigurationListener::class.java)
+                method.invoke(mBleManager, mac, isOpen, listener)
+                return
+            } catch (e: NoSuchMethodException) {
+                // Ignore and try next
+            }
+
+            // 2. Try setDataStoreOptionSwitch (MST03 documentation name)
+            try {
+                val method = mBleManager.javaClass.getMethod("setDataStoreOptionSwitch", String::class.java, Int::class.java, OnModifyConfigurationListener::class.java)
+                method.invoke(mBleManager, mac, if (isOpen) 1 else 0, listener)
+                return
+            } catch (e: NoSuchMethodException) {
+                 // Ignore and try next
+            }
+
+            // 3. Try setIndustrialHTSensorConfiguration if it's a field there
+            // (Skipping for now as it requires complex object construction)
+
+            Log.e(TAG, "No storage configuration method found in SDK manager via reflection.")
+            promise.reject("SDK_ERROR", "Device storage configuration method not supported by this SDK version.")
+        } catch (e: Exception) {
+            Log.e(TAG, "Reflection failed to invoke storage method", e)
+            promise.reject("REFLECT_ERROR", e.message)
+        }
     }
 
     // React Native Bridge required methods

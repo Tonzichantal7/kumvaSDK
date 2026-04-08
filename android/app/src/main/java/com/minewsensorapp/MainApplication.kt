@@ -6,6 +6,7 @@ import com.facebook.react.ReactApplication
 import com.facebook.react.ReactHost
 import com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative
 import com.facebook.react.defaults.DefaultReactHost.getDefaultReactHost
+import com.ylwl.industry.manager.IndustrySensorBleManager
 
 class MainApplication : Application(), ReactApplication {
 
@@ -21,6 +22,8 @@ class MainApplication : Application(), ReactApplication {
 
   override fun onCreate() {
     super.onCreate()
+    // Initialize Minew Industry Sensor SDK
+    // The SDK instance self-manages initialization inside MinewBleModule (company id + secret key).
     loadReactNative(this)
   }
 }

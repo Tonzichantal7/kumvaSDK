@@ -108,11 +108,8 @@ export default function ConfigureDeviceScreen() {
         min_temp:   min,
         max_temp:   max,
       });
-      Alert.alert(
-        'Device Saved',
-        `${name.trim()} has been configured and saved successfully.`,
-        [{ text: 'Go to Dashboard', onPress: () => navigation.navigate('Dashboard') }]
-      );
+      Alert.alert('Device Saved', `${name.trim()} has been configured and saved successfully.`);
+      navigation.navigate('Dashboard');
     } catch (err) {
       Alert.alert('Error', 'Failed to save device configuration. Please try again.');
     }

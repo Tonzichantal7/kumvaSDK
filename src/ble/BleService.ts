@@ -1,21 +1,19 @@
 export type SensorReading = {
-  mac:           string;
-  identifier:    string;
-  name:          string;
-  temperature:   number;
-  humidity:      number;
-  battery:       number;
-  rssi:          number;
-  warningStatus: 'Normal' | 'AbNormal';
-  firmVersion:   string;
+  mac: string;
+  identifier: string;
+  name: string;
+  temperature: number;
+  humidity: number;
+  battery: number;
+  firmVersion: string;
 };
 
-export type ScanCallback       = (devices: SensorReading[]) => void;
+export type ScanCallback = (devices: SensorReading[]) => void;
 export type ConnectionCallback = (mac: string, state: string) => void;
-export type NotifyCallback     = (mac: string, uuid: string, data: string) => void;
+export type NotifyCallback = (mac: string, uuid: string, data: string) => void;
 export type ServiceDiscoveredCallback = (mac: string) => void;
-export type HistoryCallback    = (mac: string, data: { temperature: number; humidity: number; timestamp: number }[]) => void;
-export type ConfigCallback     = (mac: string, success: boolean, type: string) => void;
+export type HistoryCallback = (mac: string, data: { temperature: number; humidity: number; timestamp: number }[]) => void;
+export type ConfigCallback = (mac: string, success: boolean, type: string) => void;
 
 export interface BleService {
   startScan(callback: ScanCallback): void;
@@ -29,5 +27,6 @@ export interface BleService {
   onConfigResult(callback: ConfigCallback): void;
   readHistoryData(mac: string): void;
   setTemperatureUnit(mac: string, isCelsius: boolean): void;
+  setOpenHistoryDataStore(mac: string, isOpen: boolean): Promise<boolean>;
   sendCommand(mac: string, service: string, characteristic: string, data: string): void;
 }

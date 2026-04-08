@@ -79,6 +79,10 @@ class BleService {
     MinewBleModule.setTemperatureUnit(mac, isCelsius);
   }
 
+  async setOpenHistoryDataStore(mac: string, isOpen: boolean): Promise<boolean> {
+    return await MinewBleModule.setOpenHistoryDataStore(mac, isOpen);
+  }
+
   sendCommand(mac: string, serviceUuid: string, charUuid: string, hexData: string) {
     MinewBleModule.sendCommand(mac, serviceUuid, charUuid, hexData);
   }
