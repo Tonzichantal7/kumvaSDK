@@ -22,9 +22,15 @@ const initTables = async (database: SQLite.SQLiteDatabase): Promise<void> => {
       category      TEXT    NOT NULL,
       min_temp      REAL    NOT NULL,
       max_temp      REAL    NOT NULL,
-      registered_at TEXT    DEFAULT (datetime('now'))
+      registered_at TEXT    DEFAULT (datetime('now')),
+      last_synced_at TEXT
     );
   `);
+  try {
+    await database.executeSql(`ALTER TABLE devices ADD COLUMN last_synced_at TEXT`);
+  } catch (ignored) {
+    // column already exists
+  }
   await database.executeSql(`
     CREATE TABLE IF NOT EXISTS readings (
       id             INTEGER PRIMARY KEY AUTOINCREMENT,

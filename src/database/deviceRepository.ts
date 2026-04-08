@@ -9,6 +9,7 @@ export type Device = {
   min_temp:       number;
   max_temp:       number;
   registered_at?: string;
+  last_synced_at?: string;
 };
 
 export type Reading = {
@@ -24,7 +25,7 @@ export const registerDevice = async (device: Device): Promise<void> => {
   const db = await getDB();
   await db.executeSql(
     `INSERT INTO devices (mac, name, secret_key, category, min_temp, max_temp)
-     VALUES (?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(mac) DO UPDATE SET
        name=excluded.name, secret_key=excluded.secret_key,
        category=excluded.category, min_temp=excluded.min_temp, max_temp=excluded.max_temp`,
@@ -50,6 +51,15 @@ export const getDeviceByMac = async (mac: string): Promise<Device | null> => {
     `SELECT * FROM devices WHERE mac = ? LIMIT 1`, [mac]
   );
   return result.rows.length > 0 ? result.rows.item(0) : null;
+};
+
+export const updateDeviceSyncTime = async (mac: string, timestamp?: string): Promise<void> => {
+  const db = await getDB();
+  const recordedAt = timestamp ?? new Date().toISOString().replace('T', ' ').split('.')[0];
+  await db.executeSql(
+    `UPDATE devices SET last_synced_at = ? WHERE mac = ?`,
+    [recordedAt, mac]
+  );
 };
 
 export const isDeviceRegistered = async (mac: string): Promise<boolean> => {

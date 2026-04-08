@@ -1,14 +1,15 @@
-import { NativeModules, NativeEventEmitter } from 'react-native';
+import { NativeModules, NativeEventEmitter, EmitterSubscription } from 'react-native';
 import { ScanCallback, ConnectionCallback, NotifyCallback, ServiceDiscoveredCallback, SensorReading } from './BleService';
 
 const { MinewBleModule } = NativeModules;
 const emitter = new NativeEventEmitter(MinewBleModule);
 
 class BleService {
-  private scanSub: any = null;
-  private connSub: any = null;
-  private notifySub: any = null;
-  private servicesSub: any = null;
+  private scanSub: EmitterSubscription | null = null;
+  private connSubs: EmitterSubscription[] = [];
+  private notifySub: EmitterSubscription | null = null;
+  private servicesSub: EmitterSubscription | null = null;
+  private historySubs: EmitterSubscription[] = [];
 
   startScan(callback: ScanCallback) {
     this.scanSub?.remove();
@@ -26,11 +27,15 @@ class BleService {
   }
 
   onConnectionChange(callback: ConnectionCallback) {
-    this.connSub?.remove();
-    this.connSub = emitter.addListener(
+    const sub = emitter.addListener(
       'onConnectionChange',
       ({ mac, state }: { mac: string; state: string }) => callback(mac, state)
     );
+    this.connSubs.push(sub);
+    return () => {
+      sub.remove();
+      this.connSubs = this.connSubs.filter(s => s !== sub);
+    };
   }
 
   connectToDevice(mac: string, secretKey: string) {
@@ -58,10 +63,15 @@ class BleService {
   }
 
   onHistoryDataReceived(callback: (mac: string, data: any[]) => void) {
-    emitter.addListener(
+    const sub = emitter.addListener(
       'onHistoryDataReceived',
       ({ mac, history }: { mac: string; history: any[] }) => callback(mac, history)
     );
+    this.historySubs.push(sub);
+    return () => {
+      sub.remove();
+      this.historySubs = this.historySubs.filter(s => s !== sub);
+    };
   }
 
   onConfigResult(callback: (mac: string, success: boolean, type: string) => void) {
@@ -89,10 +99,12 @@ class BleService {
 
   removeAllListeners() {
     emitter.removeAllListeners('onDevicesUpdated');
-    emitter.removeAllListeners('onConnectionChange');
+    this.connSubs.forEach(sub => sub.remove());
+    this.connSubs = [];
     emitter.removeAllListeners('onNotifyData');
     emitter.removeAllListeners('onServicesDiscovered');
-    emitter.removeAllListeners('onHistoryDataReceived');
+    this.historySubs.forEach(sub => sub.remove());
+    this.historySubs = [];
     emitter.removeAllListeners('onConfigResult');
   }
 }

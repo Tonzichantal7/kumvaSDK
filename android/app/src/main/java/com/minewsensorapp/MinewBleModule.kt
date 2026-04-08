@@ -11,6 +11,7 @@ import com.ylwl.industry.enums.HtFrameType
 import com.ylwl.industry.enums.MSensorConnectionState
 import com.ylwl.industry.frames.DeviceStaticInfoFrame
 import com.ylwl.industry.frames.IndustrialHtFrame
+import com.minewtech.sensor.ble.bean.SensorModule
 import com.minewtech.sensor.ble.bean.HtHistoryData
 import com.minewtech.sensor.ble.interfaces.outside.OnReceiveDataListener
 import com.ylwl.industry.interfaces.OnModifyConfigurationListener
@@ -31,7 +32,6 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
     companion object {
         private const val TAG = "MinewBLE"
         private const val DEFAULT_SECRET_KEY = "minewtech1234567"
-        private const val DEFAULT_COMPANY_ID = "3906"
     }
 
     override fun getName() = "MinewBleModule"
@@ -53,6 +53,10 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
     private val discoveredDevices = mutableMapOf<String, DeviceData>()
     private var pendingSecretKey: String = DEFAULT_SECRET_KEY
     private var pendingMac: String = ""
+
+    private val frameMapField by lazy {
+        SensorModule::class.java.getDeclaredField("mMinewFrameMap").apply { isAccessible = true }
+    }
 
     private val sendPasswordMethod by lazy {
         try {
@@ -86,7 +90,6 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
     }
 
     init {
-        mBleManager.setCompanyId(DEFAULT_COMPANY_ID)
         mBleManager.setSecretKey(DEFAULT_SECRET_KEY)
         mBleManager.setOnConnStateListener(mConnStateListener)
     }
@@ -138,7 +141,7 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
 
                 val industrialHtFrame = sensor.getMinewFrame(HtFrameType.INDUSTRIAL_HT_FRAME) as? IndustrialHtFrame
                 val staticInfoFrame = sensor.getMinewFrame(HtFrameType.DEVICE_STATIC_INFO_FRAME) as? DeviceStaticInfoFrame
-
+                
                 // In some versions it might be getBattery() or getBatteryLevel()
                 // Based on demo: deviceStaticInfoFrame.getBattery()
                 val battery = staticInfoFrame?.battery
@@ -149,14 +152,65 @@ class MinewBleModule(private val reactContext: ReactApplicationContext) :
                 data.sensorInstance = sensor
                 data.rssi = rssi
                 data.lastSeen = System.currentTimeMillis()
-                industrialHtFrame?.let {
-                    data.temperature = it.temperature.toDouble()
-                    data.humidity = it.humidity.toDouble()
-                }
+                val (temp, hum) = resolveTemperatureHumidity(sensor, industrialHtFrame)
+                temp?.let { data.temperature = it }
+                hum?.let { data.humidity = it }
                 battery?.let { data.battery = it }
             }
         }
         emitDevices()
+    }
+
+    private fun resolveTemperatureHumidity(
+        sensor: IndustrialHtSensor,
+        industrialFrame: IndustrialHtFrame?
+    ): Pair<Double?, Double?> {
+        industrialFrame?.let {
+            val tempValid = try { !it.isTemperatureInvalid() } catch (e: Exception) { true }
+            val humValid = try { !it.isHumidityInvalid() } catch (e: Exception) { true }
+            val temp = it.temperature.toDouble()
+            val hum = it.humidity.toDouble()
+            if ((tempValid && temp.isFinite()) || (humValid && hum.isFinite())) {
+                return Pair(temp.takeIf { tempValid }, hum.takeIf { humValid })
+            }
+        }
+        return extractFromFrames(sensor)
+    }
+
+    private fun extractFromFrames(sensor: IndustrialHtSensor): Pair<Double?, Double?> {
+        val frameMap = try {
+            @Suppress("UNCHECKED_CAST")
+            frameMapField.get(sensor) as? Map<*, *>
+        } catch (e: Exception) {
+            null
+        }
+        frameMap?.forEach { (_, frame) ->
+            val temp = readDoubleFromFrame(frame, temperatureGetters)
+            val hum = readDoubleFromFrame(frame, humidityGetters)
+            if (temp != null || hum != null) {
+                return Pair(temp, hum)
+            }
+        }
+        return Pair(null, null)
+    }
+
+    private val temperatureGetters = listOf("getTemperature", "getTemp", "temperature", "getTempValue")
+    private val humidityGetters = listOf("getHumidity", "getHumi", "getHum", "humidity", "getHumidityValue")
+
+    private fun readDoubleFromFrame(frame: Any?, names: List<String>): Double? {
+        if (frame == null) return null
+        for (name in names) {
+            try {
+                val method = frame.javaClass.getMethod(name)
+                val result = method.invoke(frame)
+                when (result) {
+                    is Number -> return result.toDouble()
+                    is String -> result.toDoubleOrNull()?.let { return it }
+                }
+            } catch (ignored: Exception) {
+            }
+        }
+        return null
     }
 
     private fun emitDevices() {

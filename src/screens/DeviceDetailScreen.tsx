@@ -13,6 +13,7 @@ import {
   getDeviceByMac, getIncidentCount,
   getReadingsLast7Days, getReadingsForDevice,
   saveReading, Device, Reading,
+  updateDeviceSyncTime,
 } from '../database/deviceRepository';
 import { bleService } from '../ble/RealBleService';
 import { SensorReading } from '../ble/BleService';
@@ -110,7 +111,7 @@ export default function DeviceDetailScreen() {
     });
 
     // 2. Connection Change Listener
-    bleService.onConnectionChange((m, state) => {
+    const removeConnectionListener = bleService.onConnectionChange((m, state) => {
       if (m === mac) {
         setConnState(state as any);
         if (state === 'disconnected') {
@@ -136,7 +137,7 @@ export default function DeviceDetailScreen() {
     });
 
     // 3. Official SDK History Listener
-    bleService.onHistoryDataReceived((m, history) => {
+    const removeHistoryListener = bleService.onHistoryDataReceived((m, history) => {
       if (m === mac) {
         console.log(`Sync complete for ${m}. Received ${history.length} records.`);
         Promise.all(history.map(item => {
@@ -154,12 +155,13 @@ export default function DeviceDetailScreen() {
               battery: live?.battery ?? 100,
               recorded_at: dateStr,
            });
-        })).then(() => {
+        })).then(async () => {
            setSyncing(false);
            syncingRef.current = false;
            bleService.disconnectDevice(mac); // Disconnect after autonomous sync completes
            Alert.alert('Sync Successful', `Received ${history.length} historical records.`);
-           load();
+            await updateDeviceSyncTime(mac);
+            load();
         });
       }
     });
@@ -175,6 +177,8 @@ export default function DeviceDetailScreen() {
     return () => {
       bleService.stopScan();
       bleService.disconnectDevice(mac);
+      removeConnectionListener?.();
+      removeHistoryListener?.();
     };
   }, [mac, load]);
 

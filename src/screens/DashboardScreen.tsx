@@ -1,4 +1,4 @@
-import React, { useCallback, useState, useRef } from 'react';
+import React, { useCallback, useState, useRef, useEffect } from 'react';
 import {
   View, Text, StyleSheet,
   TouchableOpacity, ScrollView,
@@ -9,8 +9,9 @@ import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { MaterialDesignIcons } from '@react-native-vector-icons/material-design-icons';
 import { RootStackParamList } from '../navigation/AppNavigator';
 import {
-  getAllDevices, deleteDevice,
-  saveReading, Device,
+  getAllDevices,
+  saveReading, Device, updateDeviceSyncTime,
+  getReadingsForDevice, Reading,
 } from '../database/deviceRepository';
 import { bleService } from '../ble/RealBleService';
 import { SensorReading } from '../ble/BleService';
@@ -28,6 +29,8 @@ type DashboardItem = Device & {
 
 const CATEGORIES = ['Freezer', 'Cold Room', 'Fridge', 'General Area'] as const;
 const SYNC_INTERVAL_MS = 1 * 60 * 1000; // 1 minute
+const AUTO_SYNC_INTERVAL_MS = 10 * 60 * 1000;
+const DEFAULT_SECRET_KEY = 'minewtech1234567';
 
 async function requestBlePermissions(): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
@@ -53,9 +56,28 @@ export default function DashboardScreen() {
   const [discovered, setDiscovered] = useState<SensorReading[]>([]);
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const lastSyncTimes = useRef<Record<string, number>>({});
+  const pendingAutoSync = useRef<Record<string, boolean>>({});
   const navigation = useNavigation<NavProp>();
+  const [cachedReadings, setCachedReadings] = useState<Record<string, Reading | null>>({});
 
-  const startBle = useCallback(async () => {
+  const refreshDevices = useCallback(() => {
+    getAllDevices().then(registered => {
+      setDevices(registered.map(d => ({ ...d, online: false })));
+    });
+  }, []);
+
+  const scheduleAutoSync = useCallback((device: DashboardItem) => {
+    if (!device.online) return;
+    const now = Date.now();
+    const lastSynced = device.last_synced_at ? new Date(device.last_synced_at).getTime() : 0;
+    if (now - lastSynced < AUTO_SYNC_INTERVAL_MS) return;
+    if (pendingAutoSync.current[device.mac]) return;
+    pendingAutoSync.current[device.mac] = true;
+    const secretKey = device.secret_key?.trim() || DEFAULT_SECRET_KEY;
+    bleService.connectToDevice(device.mac, secretKey);
+  }, []);
+
+ const startBle = useCallback(async () => {
     const ok = await requestBlePermissions();
     if (!ok) {
       setShowPermissionModal(true);
@@ -69,58 +91,97 @@ export default function DashboardScreen() {
       const now = Date.now();
 
       // 1. Update registered devices
-      setDevices(prev =>
-        prev.map(device => {
+      setDevices(prev => {
+        const readyForSync: DashboardItem[] = [];
+        const updated = prev.map(device => {
           const live = liveMap.get(device.mac);
-          if (live) {
-            const outOfRange = live.temperature < device.min_temp || live.temperature > device.max_temp;
-            const warning = outOfRange ? 'AbNormal' : 'Normal';
-
-            // Throttle saving
-            const lastSync = lastSyncTimes.current[device.mac] || 0;
-            if (now - lastSync >= SYNC_INTERVAL_MS) {
-                lastSyncTimes.current[device.mac] = now;
-                saveReading({
-                  mac:            device.mac,
-                  temperature:    live.temperature,
-                  humidity:       live.humidity,
-                  battery:        live.battery,
-                }).catch(() => {});
-            }
-
-            return {
-              ...device,
-              online:        true,
-              temperature:   live.temperature,
-              humidity:      live.humidity,
-              battery:       live.battery,
-              rssi:          live.rssi,
-              warningStatus: warning,
-            };
+          if (!live) {
+            return { ...device, online: false };
           }
-          return { ...device, online: false };
-        })
-      );
+          const outOfRange = live.temperature < device.min_temp || live.temperature > device.max_temp;
+          const warning = outOfRange ? 'AbNormal' : 'Normal';
 
-      // 2. Identify discovered but unregistered sensors
-      const registeredMacs = new Set(devices.map(d => d.mac));
-      const newlyDiscovered = liveDevices.filter(d => !registeredMacs.has(d.mac));
-      setDiscovered(newlyDiscovered);
+          // Throttle saving
+          const lastSync = lastSyncTimes.current[device.mac] || 0;
+          if (now - lastSync >= SYNC_INTERVAL_MS) {
+            lastSyncTimes.current[device.mac] = now;
+            saveReading({
+              mac:            device.mac,
+              temperature:    live.temperature,
+              humidity:       live.humidity,
+              battery:        live.battery,
+            }).catch(() => {});
+          }
+
+          const updatedDevice = {
+            ...device,
+            online:        true,
+            temperature:   live.temperature,
+            humidity:      live.humidity,
+            battery:       live.battery,
+            rssi:          live.rssi,
+            warningStatus: warning,
+          };
+          readyForSync.push(updatedDevice);
+          return updatedDevice;
+        });
+
+        const registeredMacs = new Set(updated.map(d => d.mac));
+        const newlyDiscovered = liveDevices.filter(d => !registeredMacs.has(d.mac));
+        setDiscovered(newlyDiscovered);
+        readyForSync.forEach(device => scheduleAutoSync(device));
+        return updated;
+      });
     });
-  }, [devices]);
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
-      getAllDevices().then(registered => {
-        setDevices(registered.map(d => ({ ...d, online: false })));
-        startBle();
-      });
+      refreshDevices();
+      startBle();
       return () => bleService.stopScan();
-    }, [startBle])
+    }, [refreshDevices, startBle])
   );
 
-  const activeSensors = devices.filter(d => d.online).length;
-  const batteryAvg = devices.filter(d => d.online && d.battery).reduce((sum, d) => sum + (d.battery || 0), 0) / (activeSensors || 1);
+  useEffect(() => {
+    const removeConn = bleService.onConnectionChange((mac, state) => {
+      if (state === 'connected_complete' && pendingAutoSync.current[mac]) {
+        bleService.readHistoryData(mac);
+      }
+      if (state === 'disconnected') {
+        pendingAutoSync.current[mac] = false;
+      }
+    });
+    return removeConn;
+  }, []);
+
+  useEffect(() => {
+    const removeHistory = bleService.onHistoryDataReceived(async (mac, history) => {
+      if (!pendingAutoSync.current[mac]) {
+        return;
+      }
+      pendingAutoSync.current[mac] = false;
+      await updateDeviceSyncTime(mac);
+      refreshDevices();
+      bleService.disconnectDevice(mac);
+    });
+    return removeHistory;
+  }, [refreshDevices]);
+
+  useEffect(() => {
+    if (devices.length === 0) {
+      return;
+    }
+    Promise.all(devices.map(device =>
+      getReadingsForDevice(device.mac, 1).then(rows => rows[0] ?? null)
+    )).then(results => {
+      const map: Record<string, Reading | null> = {};
+      devices.forEach((device, idx) => {
+        map[device.mac] = results[idx];
+      });
+      setCachedReadings(map);
+    });
+  }, [devices]);
 
   const renderEmptyState = () => (
     <View style={s.emptyContainer}>
@@ -139,92 +200,101 @@ export default function DashboardScreen() {
     </View>
   );
 
-  const renderHeader = () => {
-    if (devices.length === 0) return null;
+  const groupedOnline = CATEGORIES
+    .map(cat => ({ category: cat, items: devices.filter(d => d.category === cat && d.online) }))
+    .filter(g => g.items.length > 0);
+  const groupedOffline = CATEGORIES
+    .map(cat => ({ category: cat, items: devices.filter(d => d.category === cat && !d.online) }))
+    .filter(g => g.items.length > 0);
+  const handleCardPress = useCallback((mac: string) => {
+    navigation.navigate('DeviceDetail', { mac });
+  }, [navigation]);
+
+  const handleManualSync = useCallback((device: DashboardItem) => {
+    const secretKey = device.secret_key?.trim() || DEFAULT_SECRET_KEY;
+    pendingAutoSync.current[device.mac] = true;
+    bleService.connectToDevice(device.mac, secretKey);
+  }, []);
+
+  const renderSection = (title: string, groups: { category: string; items: DashboardItem[] }[], isOnline: boolean) => {
+    if (groups.length === 0) return null;
     return (
-      <View style={s.statsHeader}>
-         <View style={s.statBox}>
-            <Text style={s.statLabel}>Active Sensors</Text>
-            <Text style={s.statValue}>{activeSensors}</Text>
-         </View>
-         <View style={s.statBox}>
-            <Text style={s.statLabel}>Battery Avg</Text>
-            <Text style={s.statValue}>{activeSensors ? Math.round(batteryAvg) + '%' : '--'}</Text>
-         </View>
+      <View style={{ marginTop: 10 }}>
+        <Text style={[s.sectionTitle, { marginBottom: 8 }]}>{title}</Text>
+        {groups.map(group => (
+          <View key={`${title}-${group.category}`} style={s.group}>
+            <Text style={s.groupTitle}>{group.category}</Text>
+            {group.items.map(item => (
+              <TouchableOpacity
+                key={item.mac}
+                style={s.card}
+                onPress={() => handleCardPress(item.mac)}
+              >
+                <View style={s.cardRow}>
+                  <Text style={s.deviceName}>{item.name}</Text>
+                  <View style={[s.statusDot, isOnline ? s.statusDotOnline : s.statusDotOffline]} />
+                </View>
+                {item.online ? (
+                  <>
+                  <View style={s.readingsRow}>
+                    <View style={s.readingBox}>
+                      <MaterialDesignIcons name="thermometer" size={20} color="#8B5CF6" />
+                      <Text style={s.readingValue}>
+                        {((item.temperature ?? cachedReadings[item.mac]?.temperature) !== undefined &&
+                          !isNaN((item.temperature ?? cachedReadings[item.mac]?.temperature) as number)
+                        )
+                          ? ((item.temperature ?? cachedReadings[item.mac]?.temperature) as number).toFixed(1)
+                          : '--'}
+                      </Text>
+                      <Text style={s.readingUnit}>°C</Text>
+                    </View>
+                    <View style={s.divider} />
+                    <View style={s.readingBox}>
+                      <MaterialDesignIcons name="water-percent" size={20} color="#0EA5E9" />
+                      <Text style={[s.readingValue, { color: '#0EA5E9' }]}>
+                        {((item.humidity ?? cachedReadings[item.mac]?.humidity) !== undefined &&
+                          !isNaN((item.humidity ?? cachedReadings[item.mac]?.humidity) as number)
+                        )
+                          ? ((item.humidity ?? cachedReadings[item.mac]?.humidity) as number).toFixed(1)
+                          : '--'}
+                      </Text>
+                      <Text style={[s.readingUnit, { color: '#0EA5E9' }]}>%</Text>
+                    </View>
+                  </View>
+                    <View style={[s.readingsRow, { marginTop: 8 }]}>
+                      <View style={s.readingBox}>
+                        <MaterialDesignIcons name="battery-70" size={18} color="#64748B" />
+                        <Text style={s.advText}>
+                          {item.battery !== undefined ? `${item.battery}%` : '--'}
+                        </Text>
+                      </View>
+                      <View style={s.dividerSmall} />
+                      <View style={s.readingBox}>
+                        <MaterialDesignIcons name="signal-variant" size={18} color="#64748B" />
+                        <Text style={s.advText}>
+                          {item.rssi !== undefined ? `${item.rssi} dBm` : '--'}
+                        </Text>
+                      </View>
+                    </View>
+                    <TouchableOpacity style={s.syncBtn} onPress={() => handleManualSync(item)}>
+                      <MaterialDesignIcons name="sync" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                      <Text style={s.syncBtnText}>Sync Now</Text>
+                    </TouchableOpacity>
+                  </>
+                ) : null}
+              </TouchableOpacity>
+            ))}
+          </View>
+        ))}
       </View>
     );
   };
 
-  const grouped = CATEGORIES
-    .map(cat => ({ category: cat, items: devices.filter(d => d.category === cat) }))
-    .filter(g => g.items.length > 0);
-
   return (
     <View style={s.container}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 100 }}>
-        {renderHeader()}
-
-        {grouped.length > 0 && (
-          <View style={{ marginTop: 10 }}>
-            {grouped.map(group => (
-              <View key={group.category} style={s.group}>
-                <Text style={s.groupTitle}>{group.category}</Text>
-                {group.items.map(item => (
-                  <TouchableOpacity
-                    key={item.mac}
-                    style={s.card}
-                    onPress={() => navigation.navigate('DeviceDetail', { mac: item.mac })}
-                  >
-                    <View style={s.cardRow}>
-                      <Text style={s.deviceName}>{item.name}</Text>
-                      <View style={[s.dot, { backgroundColor: item.online ? '#10B981' : '#94A3B8' }]} />
-                    </View>
-              
-                    {item.online ? (
-                      <View>
-                        <View style={s.readingsRow}>
-                          <View style={s.readingBox}>
-                            <MaterialDesignIcons name="thermometer" size={20} color="#8B5CF6" />
-                            <Text style={s.readingValue}>
-                              {item.temperature !== undefined && !isNaN(item.temperature) ? item.temperature.toFixed(1) : '--'}
-                            </Text>
-                            <Text style={s.readingUnit}>°C</Text>
-                          </View>
-                          <View style={s.divider} />
-                          <View style={s.readingBox}>
-                            <MaterialDesignIcons name="water-percent" size={20} color="#0EA5E9" />
-                            <Text style={[s.readingValue, { color: '#0EA5E9' }]}>
-                              {item.humidity !== undefined && !isNaN(item.humidity) ? item.humidity.toFixed(1) : '--'}
-                            </Text>
-                            <Text style={[s.readingUnit, { color: '#0EA5E9' }]}>%</Text>
-                          </View>
-                        </View>
-                        
-                        <View style={[s.readingsRow, { marginTop: 8 }]}>
-                           <View style={s.readingBox}>
-                            <MaterialDesignIcons name="battery-70" size={18} color="#64748B" />
-                            <Text style={s.advText}>
-                              {item.battery !== undefined ? `${item.battery}%` : '--'}
-                            </Text>
-                          </View>
-                          <View style={s.dividerSmall} />
-                          <View style={s.readingBox}>
-                            <MaterialDesignIcons name="signal-variant" size={18} color="#64748B" />
-                            <Text style={s.advText}>
-                              {item.rssi !== undefined ? `${item.rssi} dBm` : '--'}
-                            </Text>
-                          </View>
-                        </View>
-                      </View>
-                    ) : (
-                      <Text style={s.offline}>Offline - Not in range</Text>
-                    )}
-                  </TouchableOpacity>
-                ))}
-              </View>
-            ))}
-          </View>
-        )}
+        {renderSection('Online Sensors', groupedOnline, true)}
+        {renderSection('Offline Sensors', groupedOffline, false)}
 
         {/* Discovered Nearby Section */}
         {discovered.length > 0 && (
@@ -307,16 +377,15 @@ export default function DashboardScreen() {
 
 const s = StyleSheet.create({
   container:      { flex: 1, backgroundColor: '#FFFFFF', paddingHorizontal: 16 },
-  statsHeader:    { flexDirection: 'row', gap: 12, marginVertical: 16 },
-  statBox:        { flex: 1, backgroundColor: '#F1F5F9', borderRadius: 12, padding: 16, alignItems: 'center' },
-  statLabel:      { fontSize: 13, color: '#64748B', fontWeight: '500' },
-  statValue:      { fontSize: 24, fontWeight: '700', color: '#1E293B', marginTop: 4 },
   group:          { marginBottom: 20 },
   groupTitle:     { fontSize: 14, fontWeight: '600', color: '#64748B', marginBottom: 10, textTransform: 'uppercase' },
+  sectionTitle:   { fontSize: 14, fontWeight: '700', color: '#1E1E2A' },
+  statusDot:      { width: 12, height: 12, borderRadius: 6, marginLeft: 8 },
+  statusDotOnline:{ backgroundColor: '#10B981' },
+  statusDotOffline:{ backgroundColor: '#EF4444' },
   card:           { backgroundColor: '#F8FAFC', borderRadius: 16, padding: 16, marginBottom: 12, borderWidth: 1, borderColor: '#F1F5F9' },
   cardRow:        { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
   deviceName:     { fontSize: 16, fontWeight: '700', color: '#1E293B', flex: 1 },
-  dot:            { width: 10, height: 10, borderRadius: 5 },
   readingsRow:    { flexDirection: 'row', alignItems: 'center' },
   readingBox:     { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 },
   readingValue:   { fontSize: 18, fontWeight: '700', color: '#8B5CF6' },
@@ -324,7 +393,17 @@ const s = StyleSheet.create({
   divider:        { width: 1, height: 20, backgroundColor: '#E2E8F0', marginHorizontal: 12 },
   dividerSmall:   { width: 1, height: 14, backgroundColor: '#E2E8F0', marginHorizontal: 12 },
   advText:        { fontSize: 13, color: '#64748B', fontWeight: '500' },
-  offline:        { color: '#94A3B8', fontSize: 13 },
+  syncBtn:        {
+    marginTop: 12,
+    backgroundColor: '#2563EB',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  syncBtnText:    { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
   emptyContainer: { alignItems: 'center', marginTop: 60, paddingHorizontal: 20 },
   emptyIconCircle: { width: 80, height: 80, borderRadius: 40, backgroundColor: '#F5F3FF', justifyContent: 'center', alignItems: 'center', marginBottom: 20 },
   emptyTitle:     { fontSize: 20, fontWeight: '700', color: '#1E293B', marginBottom: 12 },
