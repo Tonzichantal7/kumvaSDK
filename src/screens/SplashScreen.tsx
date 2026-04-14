@@ -1,49 +1,47 @@
-import React, { useEffect } from 'react';
-import { View, Text, StyleSheet } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
-import { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { MaterialDesignIcons } from '@react-native-vector-icons/material-design-icons';
-import { RootStackParamList } from '../navigation/AppNavigator';
+import React, { useEffect, useRef } from 'react';
+import { View, Image, StyleSheet, Animated } from 'react-native';
 
-type NavProp = NativeStackNavigationProp<RootStackParamList, 'Splash'>;
+interface Props {
+  onFinish: () => void;
+}
 
-export default function SplashScreen() {
-  const navigation = useNavigation<NavProp>();
+export default function SplashScreen({ onFinish }: Props) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  const scale   = useRef(new Animated.Value(0.8)).current;
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      navigation.replace('Dashboard');
-    }, 2000);
-    return () => clearTimeout(timer);
-  }, [navigation]);
+    Animated.sequence([
+      Animated.parallel([
+        Animated.spring(scale,   { toValue: 1,    friction: 6, tension: 80, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 1,    duration: 500,            useNativeDriver: true }),
+      ]),
+      Animated.delay(800),
+      Animated.parallel([
+        Animated.timing(scale,   { toValue: 0.9,  duration: 350,            useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0,    duration: 350,            useNativeDriver: true }),
+      ]),
+    ]).start(() => onFinish());
+  }, []);
 
   return (
-    <View style={s.container}>
-      <View style={s.logoContainer}>
-        <MaterialDesignIcons name="access-point-network" size={56} color="#8B5CF6" />
-        <Text style={s.logoText}>Kumva <Text style={s.logoTextSub}>insights</Text></Text>
-      </View>
+    <View style={styles.container}>
+      <Animated.View style={{ opacity, transform: [{ scale }] }}>
+        <Image
+          source={require('../../assets/Kumva-New-Logo-D.png')}
+          style={styles.logo}
+          resizeMode="contain"
+        />
+      </Animated.View>
     </View>
   );
 }
 
-const s = StyleSheet.create({
+const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#F8FAFC',
+    backgroundColor: '#EEF1F8',
+    alignItems: 'center',
     justifyContent: 'center',
-    alignItems: 'center',
   },
-  logoContainer: {
-    alignItems: 'center',
-  },
-  logoText: {
-    fontSize: 32,
-    fontWeight: '700',
-    color: '#1E293B',
-    marginTop: 8,
-  },
-  logoTextSub: {
-    color: '#8B5CF6',
-  },
+  logo: { width: 220, height: 160 },
 });

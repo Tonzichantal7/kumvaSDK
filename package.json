@@ -3,13 +3,13 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
-    "android": "react-native run-android",
-    "ios": "react-native run-ios",
-    "lint": "eslint .",
-    "start": "react-native start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "start": "expo start",
     "test": "jest"
   },
   "dependencies": {
+    "@expo/vector-icons": "^15.1.1",
     "@react-native-vector-icons/common": "^12.4.2",
     "@react-native-vector-icons/material-design-icons": "^12.5.0",
     "@react-native/new-app-screen": "0.84.1",
@@ -17,6 +17,10 @@
     "@react-navigation/native-stack": "^7.14.7",
     "@types/react-native-sqlite-storage": "^6.0.5",
     "expo": "^55.0.12",
+    "expo-dev-client": "~55.0.27",
+    "expo-file-system": "~55.0.16",
+    "expo-notifications": "~55.0.19",
+    "expo-print": "~55.0.13",
     "react": "19.2.3",
     "react-native": "0.84.1",
     "react-native-chart-kit": "^6.12.0",
@@ -26,7 +30,8 @@
     "react-native-screens": "^4.24.0",
     "react-native-sqlite-storage": "^6.0.1",
     "react-native-svg": "^15.15.4",
-    "react-native-vision-camera": "^4.7.3"
+    "react-native-vision-camera": "^4.7.3",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",

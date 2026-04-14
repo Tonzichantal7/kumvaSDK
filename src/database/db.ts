@@ -1,46 +1,63 @@
-import SQLite from 'react-native-sqlite-storage';
+import * as SQLite from 'react-native-sqlite-storage';
+import {
+  CREATE_DEVICES_TABLE,
+  CREATE_READINGS_TABLE,
+  CREATE_INCIDENTS_TABLE,
+  CREATE_REPORTS_TABLE,
+  CREATE_REMINDERS_TABLE,
+} from './schema';
 
-SQLite.enablePromise(true);
+let db: any | null = null;
+let readyPromise: Promise<any> | null = null;
 
-let db: SQLite.SQLiteDatabase;
+function createWrappedDb(database: any) {
+  database.execAsync = (sql: string) => new Promise<void>((resolve, reject) => {
+    database.executeSql(sql, [], () => resolve(), (_db: any, err: any) => reject(err));
+  });
 
-export const getDB = async (): Promise<SQLite.SQLiteDatabase> => {
-  if (!db) {
-    db = await SQLite.openDatabase({ name: 'minew.db', location: 'default' });
-    await initTables(db);
-  }
-  return db;
-};
+  database.runAsync = (sql: string, ...params: any[]) => new Promise<void>((resolve, reject) => {
+    database.executeSql(sql, params, () => resolve(), (_db: any, err: any) => reject(err));
+  });
 
-const initTables = async (database: SQLite.SQLiteDatabase): Promise<void> => {
-  await database.executeSql(`
-    CREATE TABLE IF NOT EXISTS devices (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      mac           TEXT    UNIQUE NOT NULL,
-      name          TEXT    NOT NULL,
-      secret_key    TEXT    NOT NULL,
-      category      TEXT    NOT NULL,
-      min_temp      REAL    NOT NULL,
-      max_temp      REAL    NOT NULL,
-      registered_at TEXT    DEFAULT (datetime('now')),
-      last_synced_at TEXT
+  database.getAllAsync = <T>(sql: string, ...params: any[]) => new Promise<T[]>((resolve, reject) => {
+    database.executeSql(sql, params, (_db: any, result: any) => {
+      const rows: T[] = [];
+      for (let i = 0; i < result.rows.length; i += 1) {
+        rows.push(result.rows.item(i));
+      }
+      resolve(rows);
+    }, (_db: any, err: any) => reject(err));
+  });
+
+  return database;
+}
+
+function openDatabase(): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const database = SQLite.openDatabase(
+      { name: 'kumva_insights.db', location: 'default' },
+      () => resolve(createWrappedDb(database)),
+      (error: any) => reject(error),
     );
-  `);
-  try {
-    await database.executeSql(`ALTER TABLE devices ADD COLUMN last_synced_at TEXT`);
-  } catch (ignored) {
-    // column already exists
-  }
-  await database.executeSql(`
-    CREATE TABLE IF NOT EXISTS readings (
-      id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      mac            TEXT    NOT NULL,
-      temperature    REAL,
-      humidity       REAL,
-      battery        INTEGER,
+  });
+}
 
-      recorded_at    TEXT    DEFAULT (datetime('now')),
-      FOREIGN KEY (mac) REFERENCES devices(mac)
-    );
-  `);
-};
+export async function getReadyDb(): Promise<any> {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      if (!db) db = await openDatabase();
+      await db.execAsync('PRAGMA foreign_keys = ON;');
+      await db.execAsync(CREATE_DEVICES_TABLE);
+      await db.execAsync(CREATE_READINGS_TABLE);
+      await db.execAsync(CREATE_INCIDENTS_TABLE);
+      await db.execAsync(CREATE_REPORTS_TABLE);
+      await db.execAsync(CREATE_REMINDERS_TABLE);
+      return db;
+    })();
+  }
+  return readyPromise;
+}
+
+export async function initDb(): Promise<void> {
+  await getReadyDb();
+}
